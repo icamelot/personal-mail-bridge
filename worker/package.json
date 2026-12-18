@@ -1,0 +1,16 @@
+{
+  "name": "personal-mail-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local",
+    "build": "tsc --outDir dist/server",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/mcp.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.0.0"
+  }
+}
