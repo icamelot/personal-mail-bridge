@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll Cloudflare D1 for pending mail drafts every 15 seconds
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=2s
+Unit=personal-mail-drafts.service
+
+[Install]
+WantedBy=timers.target

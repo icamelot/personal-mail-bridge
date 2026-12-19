@@ -182,7 +182,13 @@ class D1:
     def insert_event(self, event):
         self.query(INSERT, event)
 
-    def pending_drafts(self, mailbox, limit=20):
+    def pending_drafts(self, mailbox=None, limit=20):
+        if mailbox is None:
+            return self.query(
+                "SELECT id, mailbox, to_addr, cc_addr, subject, body FROM mail_drafts "
+                "WHERE status = 'pending' ORDER BY id ASC LIMIT ?",
+                (limit,),
+            )
         return self.query(
             "SELECT id, to_addr, cc_addr, subject, body FROM mail_drafts "
             "WHERE mailbox = ? AND status = 'pending' ORDER BY id ASC LIMIT ?",
@@ -203,12 +209,16 @@ def checked(response):
     return data
 
 
-def open_inbox(client, mailbox, host, address, code):
+def login_imap(client, mailbox, host, address, code):
     checked(client.login(address, code))
     if mailbox in ("163", "pku") or host.lower().endswith((".163.com", ".netease.com", ".126.com")):
         # imaplib lacks a public ID wrapper on Python 3.10.
         imaplib.Commands.setdefault("ID", ("AUTH",))
         checked(client._simple_command("ID", '("name" "personal-mail-bridge" "version" "1.0" "vendor" "personal")'))
+
+
+def open_inbox(client, mailbox, host, address, code):
+    login_imap(client, mailbox, host, address, code)
     checked(client.select("INBOX", readonly=True))
     validity = int(client.response("UIDVALIDITY")[1][0])
     if validity < 1:
@@ -291,10 +301,11 @@ def build_draft_message(sender, to_addr, cc_addr, subject, body):
     return msg.as_bytes()
 
 
-def sync_drafts(client, mailbox, address, writer):
+def sync_drafts(client, mailbox, address, writer, drafts=None):
     if writer is None:
         return 0
-    drafts = writer.pending_drafts(mailbox)
+    if drafts is None:
+        drafts = writer.pending_drafts(mailbox)
     if not drafts:
         return 0
     folder = find_drafts_folder(client)
@@ -316,14 +327,55 @@ def sync_drafts(client, mailbox, address, writer):
     return saved
 
 
+def run_drafts_only(cfg, writer):
+    pending = writer.pending_drafts(mailbox=None, limit=50)
+    if not pending:
+        return 0
+    grouped = {}
+    for draft in pending:
+        grouped.setdefault(draft["mailbox"], []).append(draft)
+    failed = False
+    for mailbox, box_drafts in grouped.items():
+        if mailbox not in BOXES:
+            for d in box_drafts:
+                writer.mark_draft(d["id"], "failed", error="UnknownMailbox")
+            continue
+        prefix, default_host = BOXES[mailbox]
+        address, code = cfg.get(prefix + "_EMAIL"), cfg.get(prefix + "_AUTH_CODE")
+        if not (address and code):
+            for d in box_drafts:
+                writer.mark_draft(d["id"], "failed", error="UnconfiguredMailbox")
+            continue
+        host = cfg.get(prefix + "_IMAP_HOST", default_host)
+        port = int(cfg.get(prefix + "_IMAP_PORT", 993))
+        for attempt in range(2):
+            try:
+                with imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(), timeout=30) as client:
+                    login_imap(client, mailbox, host, address, code)
+                    sync_drafts(client, mailbox, address, writer, drafts=box_drafts)
+                break
+            except (ssl.SSLEOFError, TimeoutError) as exc:
+                if attempt == 0:
+                    continue
+                logging.error("%s drafts sync failed (%s)", mailbox, type(exc).__name__)
+                failed = True
+            except Exception as exc:
+                logging.error("%s drafts sync failed (%s)", mailbox, type(exc).__name__)
+                failed = True
+                break
+    return int(failed)
+
+
 def run(args):
     cfg = load_env(args.env_file)
     writer = None if args.dry_run else D1(cfg)
     if args.init_db:
         writer.init_db()
         logging.info("D1 schema initialized")
-        if not args.once:
+        if not args.once and not args.drafts_only:
             return 0
+    if args.drafts_only:
+        return run_drafts_only(cfg, writer)
     path = Path(cfg.get("STATE_DB_PATH", "sync/state.sqlite")).expanduser()
     if args.dry_run:
         path = path.resolve().as_uri() + "?mode=ro" if path.exists() else ":memory:"
@@ -364,13 +416,14 @@ def main():
     parser.add_argument("--env-file", type=Path, default=Path("sync/.env"))
     parser.add_argument("--init-db", action="store_true")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--drafts-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--backfill", type=int, default=0)
     args = parser.parse_args()
-    if args.backfill < 0 or (args.init_db and args.dry_run):
-        parser.error("Use nonnegative backfill and separate initialization from dry runs")
-    if not (args.init_db or args.once or args.dry_run):
-        parser.error("Choose --init-db, --once or --dry-run")
+    if args.backfill < 0 or ((args.init_db or args.drafts_only) and args.dry_run):
+        parser.error("Use nonnegative backfill and separate initialization/drafts-only from dry runs")
+    if not (args.init_db or args.once or args.dry_run or args.drafts_only):
+        parser.error("Choose --init-db, --once, --drafts-only or --dry-run")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     os.umask(0o077)
     try:

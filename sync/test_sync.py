@@ -247,6 +247,13 @@ class Inbox(unittest.TestCase):
         self.assertEqual(writer.mark_draft.call_args_list[0].args, (7, "saved"))
         self.assertEqual(writer.mark_draft.call_args_list[1].args, (8, "failed"))
 
+    def test_run_drafts_only_idle(self):
+        writer = Mock()
+        writer.pending_drafts.return_value = []
+        with patch("sync.mail_sync.imaplib.IMAP4_SSL") as imap_cls:
+            self.assertEqual(sync.run_drafts_only({}, writer), 0)
+            imap_cls.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

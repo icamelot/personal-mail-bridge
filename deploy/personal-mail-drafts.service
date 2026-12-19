@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync queued mail drafts to IMAP Drafts folder
+
+[Service]
+Type=oneshot
+# Change this path if the checkout is not ~/personal-mail-bridge.
+WorkingDirectory=%h/personal-mail-bridge
+ExecStart=/usr/bin/flock -n sync/run.lock /usr/bin/python3 sync/mail_sync.py --drafts-only
+UMask=0077
+NoNewPrivileges=yes
