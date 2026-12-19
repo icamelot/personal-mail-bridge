@@ -220,6 +220,33 @@ class Inbox(unittest.TestCase):
             self.run_sync(backfill=1)
         self.assertEqual(self.cursor(), 4)
 
+    def test_find_drafts_folder(self):
+        qq_client = Mock()
+        qq_client.list.return_value = ("OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren) "/" "Drafts"'])
+        self.assertEqual(sync.find_drafts_folder(qq_client), "Drafts")
+        netease = Mock()
+        netease.list.return_value = ("OK", [b'() "/" "INBOX"', b'(\\Drafts) "/" "&g0l6P3ux-"'])
+        self.assertEqual(sync.find_drafts_folder(netease), "&g0l6P3ux-")
+
+    def test_build_and_sync_drafts(self):
+        with self.assertRaises(ValueError):
+            sync.build_draft_message("a@b.c", "x@y.z\r\nBcc: evil@e.c", "", "Hi", "Body")
+        client = Mock()
+        client.list.return_value = ("OK", [b'(\\Drafts) "/" "&g0l6P3ux-"'])
+        client.append.return_value = ("OK", [b"[APPENDUID 1 2]"])
+        writer = Mock()
+        writer.pending_drafts.return_value = [
+            {"id": 7, "to_addr": "alice@example.org", "cc_addr": "bob@example.org", "subject": "你好", "body": "正文内容"},
+            {"id": 8, "to_addr": "bad\naddr@example.org", "cc_addr": "", "subject": "Bad", "body": "x"},
+        ]
+        saved = sync.sync_drafts(client, "pku", "me@example.org", writer)
+        self.assertEqual(saved, 1)
+        client.append.assert_called_once()
+        self.assertEqual(client.append.call_args.args[0], "&g0l6P3ux-")
+        self.assertEqual(client.append.call_args.args[1], r"(\Draft)")
+        self.assertEqual(writer.mark_draft.call_args_list[0].args, (7, "saved"))
+        self.assertEqual(writer.mark_draft.call_args_list[1].args, (8, "failed"))
+
 
 if __name__ == "__main__":
     unittest.main()

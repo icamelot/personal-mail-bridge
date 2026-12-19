@@ -36,11 +36,12 @@ async function queryD1<T>(env: Env, sql: string, params: (string | number)[]): P
 }
 
 const versions = ["2026-07-28", "2025-03-26", "2024-11-05"];
-const serverInfo = { name: "personal-mail-bridge", version: "1.0.0" };
+const serverInfo = { name: "personal-mail-bridge", version: "1.1.0" };
 const capabilities = { tools: {} };
 const mailboxes = ["qq", "163", "pku"];
-const annotations = (title: string) => ({
-  title, readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+const draftStatuses = ["pending", "saved", "failed"];
+const annotations = (title: string, readOnly = true) => ({
+  title, readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: false,
 });
 const tools = [
   {
@@ -65,6 +66,34 @@ const tools = [
       properties: { id: { type: "integer", minimum: 1 } },
     },
   },
+  {
+    name: "create_mail_draft",
+    description: "Queue a plain-text email draft to be saved into your IMAP Drafts folder by local sync. Never sends email automatically. Only call when explicitly requested by the user.",
+    annotations: annotations("Create Mail Draft", false),
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["mailbox", "to", "subject", "body"],
+      properties: {
+        mailbox: { type: "string", enum: mailboxes },
+        to: { type: "string", minLength: 3, maxLength: 500 },
+        cc: { type: "string", maxLength: 500 },
+        subject: { type: "string", minLength: 1, maxLength: 500 },
+        body: { type: "string", maxLength: 50000 },
+      },
+    },
+  },
+  {
+    name: "list_mail_drafts",
+    description: "List queued or saved email drafts and their sync status.",
+    annotations: annotations("List Mail Drafts"),
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        mailbox: { type: "string", enum: mailboxes },
+        status: { type: "string", enum: draftStatuses },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+    },
+  },
 ];
 
 type Obj = Record<string, unknown>;
@@ -75,6 +104,13 @@ function integer(value: unknown, min: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
 }
 function invalid(): never { throw new RpcError(-32602, "Invalid parameters"); }
+function headerString(value: unknown, max: number, required: boolean): string {
+  if (value === undefined) return required ? invalid() : "";
+  if (typeof value !== "string" || /[\r\n]/.test(value)) return invalid();
+  const trimmed = value.trim();
+  if ((required && !trimmed) || trimmed.length > max) return invalid();
+  return trimmed;
+}
 
 async function callTool(env: Env, name: unknown, args: unknown = {}) {
   if (!object(args)) return invalid();
@@ -85,6 +121,40 @@ async function callTool(env: Env, name: unknown, args: unknown = {}) {
       [args.id]);
     if (!event) throw new RpcError(-32602, "Mail event not found");
     return event;
+  }
+  if (name === "create_mail_draft") {
+    if (Object.keys(args).some(k => !["mailbox", "to", "cc", "subject", "body"].includes(k))) return invalid();
+    const mailbox = args.mailbox;
+    if (typeof mailbox !== "string" || !mailboxes.includes(mailbox)) return invalid();
+    const to = headerString(args.to, 500, true);
+    if (!to.includes("@")) return invalid();
+    const cc = headerString(args.cc, 500, false);
+    if (cc && !cc.includes("@")) return invalid();
+    const subject = headerString(args.subject, 500, true);
+    const body = args.body;
+    if (typeof body !== "string" || body.length > 50000) return invalid();
+    const now = new Date().toISOString();
+    const [draft] = await queryD1<Obj>(env,
+      "INSERT INTO mail_drafts (mailbox, to_addr, cc_addr, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?) RETURNING id, mailbox, status, created_at",
+      [mailbox, to, cc, subject, body, now]);
+    if (!draft) throw new RpcError(-32001, "Failed to queue draft");
+    return { ...draft, note: "Draft queued; local IMAP sync will save it to your Drafts folder (never auto-sent)." };
+  }
+  if (name === "list_mail_drafts") {
+    if (Object.keys(args).some(k => !["mailbox", "status", "limit"].includes(k))) return invalid();
+    const { mailbox, status, limit = 20 } = args;
+    if (!integer(limit, 1) || limit > 50) return invalid();
+    if (mailbox !== undefined && (typeof mailbox !== "string" || !mailboxes.includes(mailbox))) return invalid();
+    if (status !== undefined && (typeof status !== "string" || !draftStatuses.includes(status))) return invalid();
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (mailbox) { clauses.push("mailbox = ?"); params.push(mailbox); }
+    if (status) { clauses.push("status = ?"); params.push(status); }
+    const where = clauses.length ? " WHERE " + clauses.join(" AND ") : "";
+    const drafts = await queryD1<Obj>(env,
+      `SELECT id, mailbox, to_addr, cc_addr, subject, status, error, created_at, saved_at FROM mail_drafts${where} ORDER BY id DESC LIMIT ?`,
+      [...params, limit]);
+    return { drafts };
   }
   if (name !== "list_mail_events" ||
       Object.keys(args).some(k => !["after_id", "limit", "mailbox"].includes(k))) return invalid();

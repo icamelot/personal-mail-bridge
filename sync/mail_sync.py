@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import ssl
+import time
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -15,8 +16,9 @@ from datetime import datetime, timezone
 from email import policy
 from email.errors import HeaderParseError
 from email.header import decode_header
+from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -169,15 +171,29 @@ class D1:
         if (result.get("success") is not True or not isinstance(rows, list)
                 or len(rows) != 1 or rows[0].get("success") is not True):
             raise RuntimeError("D1 statement failed")
+        return rows[0].get("results", [])
 
     def init_db(self):
-        migration = ROOT / "migrations/0001_create_mail_events.sql"
-        for sql in migration.read_text(encoding="utf-8").split(";"):
-            if sql.strip():
-                self.query(sql.strip())
+        for migration in sorted((ROOT / "migrations").glob("*.sql")):
+            for sql in migration.read_text(encoding="utf-8").split(";"):
+                if sql.strip():
+                    self.query(sql.strip())
 
     def insert_event(self, event):
         self.query(INSERT, event)
+
+    def pending_drafts(self, mailbox, limit=20):
+        return self.query(
+            "SELECT id, to_addr, cc_addr, subject, body FROM mail_drafts "
+            "WHERE mailbox = ? AND status = 'pending' ORDER BY id ASC LIMIT ?",
+            (mailbox, limit),
+        )
+
+    def mark_draft(self, draft_id, status, saved_at="", error=""):
+        self.query(
+            "UPDATE mail_drafts SET status = ?, saved_at = ?, error = ? WHERE id = ?",
+            (status, saved_at, error, draft_id),
+        )
 
 
 def checked(response):
@@ -238,6 +254,68 @@ def sync_inbox(client, mailbox, validity, cfg, db, writer, backfill=0, dry_run=F
     logging.info("%s candidates=%d accepted=%d dry_run=%s", mailbox, len(uids), accepted, dry_run)
 
 
+LIST_RE = re.compile(r'^\(([^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?:"([^"]+)"|(\S+))\s*$')
+
+
+def find_drafts_folder(client):
+    entries = checked(client.list()) or []
+    parsed = []
+    for item in entries:
+        line = item.decode("utf-8", "replace") if isinstance(item, bytes) else str(item)
+        match = LIST_RE.match(line.strip())
+        if match:
+            flags = [f.lower() for f in match.group(1).split()]
+            name = match.group(2) or match.group(3)
+            parsed.append((flags, name))
+    for flags, name in parsed:
+        if r"\drafts" in flags:
+            return name
+    for _, name in parsed:
+        if name.lower() == "drafts" or name == "&g0l6P3ux-":
+            return name
+    return "Drafts"
+
+
+def build_draft_message(sender, to_addr, cc_addr, subject, body):
+    for field in (sender, to_addr, cc_addr, subject):
+        if "\r" in field or "\n" in field:
+            raise ValueError("Invalid header value")
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = to_addr
+    if cc_addr:
+        msg["Cc"] = cc_addr
+    msg["Subject"] = subject
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
+    msg.set_content(body or "", subtype="plain", charset="utf-8")
+    return msg.as_bytes()
+
+
+def sync_drafts(client, mailbox, address, writer):
+    if writer is None:
+        return 0
+    drafts = writer.pending_drafts(mailbox)
+    if not drafts:
+        return 0
+    folder = find_drafts_folder(client)
+    target = f'"{folder}"' if " " in folder else folder
+    saved = 0
+    for draft in drafts:
+        try:
+            raw = build_draft_message(
+                address, draft["to_addr"], draft.get("cc_addr", ""), draft["subject"], draft["body"]
+            )
+            checked(client.append(target, r"(\Draft)", imaplib.Time2Internaldate(time.time()), raw))
+            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            writer.mark_draft(draft["id"], "saved", saved_at=now)
+            saved += 1
+        except Exception as exc:
+            writer.mark_draft(draft["id"], "failed", error=type(exc).__name__)
+            logging.error("%s draft id=%s failed (%s)", mailbox, draft["id"], type(exc).__name__)
+    logging.info("%s drafts_saved=%d", mailbox, saved)
+    return saved
+
+
 def run(args):
     cfg = load_env(args.env_file)
     writer = None if args.dry_run else D1(cfg)
@@ -257,15 +335,25 @@ def run(args):
             if not (address and code):
                 continue
             enabled += 1
-            try:
-                host = cfg.get(prefix + "_IMAP_HOST", default_host)
-                port = int(cfg.get(prefix + "_IMAP_PORT", 993))
-                with imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(), timeout=30) as client:
-                    validity = open_inbox(client, mailbox, host, address, code)
-                    sync_inbox(client, mailbox, validity, cfg, db, writer, args.backfill, args.dry_run)
-            except Exception as exc:
-                logging.error("%s sync failed (%s)", mailbox, type(exc).__name__)
-                failed = True
+            host = cfg.get(prefix + "_IMAP_HOST", default_host)
+            port = int(cfg.get(prefix + "_IMAP_PORT", 993))
+            for attempt in range(2):
+                try:
+                    with imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(), timeout=30) as client:
+                        validity = open_inbox(client, mailbox, host, address, code)
+                        sync_inbox(client, mailbox, validity, cfg, db, writer, args.backfill, args.dry_run)
+                        if not args.dry_run:
+                            sync_drafts(client, mailbox, address, writer)
+                    break
+                except (ssl.SSLEOFError, TimeoutError) as exc:
+                    if attempt == 0:
+                        continue
+                    logging.error("%s sync failed (%s)", mailbox, type(exc).__name__)
+                    failed = True
+                except Exception as exc:
+                    logging.error("%s sync failed (%s)", mailbox, type(exc).__name__)
+                    failed = True
+                    break
     if not enabled:
         logging.error("No mailbox configured")
     return int(failed or not enabled)

@@ -82,6 +82,7 @@ test("missing D1 credentials", async t => {
 test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler and SQLite D1 REST", async t => {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync("../migrations/0001_create_mail_events.sql", "utf8"));
+  db.exec(readFileSync("../migrations/0002_create_mail_drafts.sql", "utf8"));
   const [account, database, token] = Array.from({length:3}, () => randomUUID());
   let failure = 0;
   const handle = async (req,res) => {
@@ -91,7 +92,7 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
     let body = "";
     for await (const part of req) body += part;
     const {sql, params} = JSON.parse(body);
-    assert.match(sql, /^SELECT /);
+    assert.match(sql, /^(SELECT |INSERT INTO mail_drafts )/);
     if (failure) {
       res.statusCode = failure;
       return res.end(JSON.stringify({success:false,errors:[token]}));
@@ -125,11 +126,13 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
   for (const protocolVersion of versions)
     assert.equal((await send("initialize",{protocolVersion})).result.protocolVersion,protocolVersion);
   const tools = (await send("tools/list")).result.tools;
-  assert.deepEqual(tools.map(x=>x.name),["list_mail_events","get_mail_detail"]);
+  assert.deepEqual(tools.map(x=>x.name),["list_mail_events","get_mail_detail","create_mail_draft","list_mail_drafts"]);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.additionalProperties,false);
-    assert.deepEqual(tool.annotations,{title:tool.name==="list_mail_events"?"List Mail Events":"Get Mail Detail",
-      readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false});
+    const readOnly = tool.name !== "create_mail_draft";
+    assert.equal(tool.annotations.readOnlyHint, readOnly);
+    assert.equal(tool.annotations.destructiveHint, false);
+    assert.equal(tool.annotations.openWorldHint, false);
   }
   assert.equal((await rpc(base,"notifications/initialized",{},null)).status,202);
   assert.deepEqual((await send("ping")).result,{});
@@ -165,6 +168,23 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
     assert.equal((await call(args,detail)).error.code,-32602);
   for (const args of [null,[],{limit:0},{limit:101},{limit:null},{limit:1.2},{after_id:-1},{after_id:"0"},{mailbox:"other"},{sql:"SELECT"}])
     assert.equal((await call(args)).error.code,-32602);
+  const draft = await payload({mailbox:"pku",to:"alice@example.org",cc:"bob@example.org",subject:"Hello",body:"Line 1\nLine 2"},"create_mail_draft");
+  assert.equal(draft.id, 1);
+  assert.equal(draft.mailbox, "pku");
+  assert.equal(draft.status, "pending");
+  const listed = await payload({mailbox:"pku",status:"pending"},"list_mail_drafts");
+  assert.equal(listed.drafts.length, 1);
+  assert.equal(listed.drafts[0].to_addr, "alice@example.org");
+  assert.equal(listed.drafts[0].cc_addr, "bob@example.org");
+  assert.equal((await payload({status:"saved"},"list_mail_drafts")).drafts.length, 0);
+  for (const bad of [
+    {mailbox:"other",to:"a@b.c",subject:"s",body:"b"},
+    {mailbox:"qq",to:"no-at-sign",subject:"s",body:"b"},
+    {mailbox:"qq",to:"a@b.c\r\nBcc: evil@x.com",subject:"s",body:"b"},
+    {mailbox:"qq",to:"a@b.c",subject:"bad\nsubject",body:"b"},
+    {mailbox:"qq",to:"a@b.c",cc:"bad-cc",subject:"s",body:"b"},
+    {mailbox:"qq",to:"a@b.c",subject:"",body:"b"},
+  ]) assert.equal((await call(bad,"create_mail_draft")).error.code,-32602);
   for (failure of [500,200]) {
     const response = await call({});
     assert.equal(response.error.code,-32001);
