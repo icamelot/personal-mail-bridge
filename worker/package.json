@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev --local",
-    "build": "tsc --outDir dist/server",
+    "build": "tsc --outDir dist/server && if test -f .openai/hosting.json; then mkdir -p dist/.openai && cp .openai/hosting.json dist/.openai/hosting.json; fi",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/mcp.test.mjs"
   },
