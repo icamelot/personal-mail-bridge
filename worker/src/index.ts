@@ -36,9 +36,10 @@ async function queryD1<T>(env: Env, sql: string, params: (string | number)[]): P
 }
 
 const versions = ["2026-07-28", "2025-03-26", "2024-11-05"];
-const serverInfo = { name: "personal-mail-bridge", version: "1.1.0" };
+const serverInfo = { name: "personal-mail-bridge", version: "1.2.0" };
 const capabilities = { tools: {} };
 const mailboxes = ["qq", "163", "pku"];
+const cursorScopes = ["all", ...mailboxes];
 const draftStatuses = ["pending", "saved", "failed"];
 const annotations = (title: string, readOnly = true) => ({
   title, readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: false,
@@ -91,6 +92,29 @@ const tools = [
         mailbox: { type: "string", enum: mailboxes },
         status: { type: "string", enum: draftStatuses },
         limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+    },
+  },
+  {
+    name: "get_mail_cursor",
+    description: "Read the shared server-side polling cursor from D1 so multiple scheduled tasks never duplicate notifications.",
+    annotations: annotations("Get Mail Cursor"),
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        scope: { type: "string", enum: cursorScopes, default: "all" },
+      },
+    },
+  },
+  {
+    name: "set_mail_cursor",
+    description: "Monotonically advance the shared server-side polling cursor in D1 after notifications succeed.",
+    annotations: { title: "Set Mail Cursor", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["last_id"],
+      properties: {
+        scope: { type: "string", enum: cursorScopes, default: "all" },
+        last_id: { type: "integer", minimum: 0 },
       },
     },
   },
@@ -155,6 +179,28 @@ async function callTool(env: Env, name: unknown, args: unknown = {}) {
       `SELECT id, mailbox, to_addr, cc_addr, subject, status, error, created_at, saved_at FROM mail_drafts${where} ORDER BY id DESC LIMIT ?`,
       [...params, limit]);
     return { drafts };
+  }
+  if (name === "get_mail_cursor") {
+    if (Object.keys(args).some(k => k !== "scope")) return invalid();
+    const scope = args.scope ?? "all";
+    if (typeof scope !== "string" || !cursorScopes.includes(scope)) return invalid();
+    const [row] = await queryD1<{scope: string; last_id: number; updated_at: string}>(env,
+      "SELECT scope, last_id, updated_at FROM mail_cursors WHERE scope = ? LIMIT 1", [scope]);
+    if (!row) return { scope, initialized: false, last_id: 0, updated_at: "" };
+    return { scope: row.scope, initialized: true, last_id: row.last_id, updated_at: row.updated_at };
+  }
+  if (name === "set_mail_cursor") {
+    if (Object.keys(args).some(k => !["scope", "last_id"].includes(k))) return invalid();
+    const scope = args.scope ?? "all";
+    if (typeof scope !== "string" || !cursorScopes.includes(scope) || !integer(args.last_id, 0)) return invalid();
+    const now = new Date().toISOString();
+    const [row] = await queryD1<{scope: string; last_id: number; updated_at: string}>(env,
+      "INSERT INTO mail_cursors (scope, last_id, updated_at) VALUES (?, ?, ?) " +
+      "ON CONFLICT(scope) DO UPDATE SET last_id = MAX(mail_cursors.last_id, excluded.last_id), updated_at = excluded.updated_at " +
+      "RETURNING scope, last_id, updated_at",
+      [scope, args.last_id, now]);
+    if (!row) throw new RpcError(-32001, "Failed to update cursor");
+    return { scope: row.scope, initialized: true, last_id: row.last_id, updated_at: row.updated_at };
   }
   if (name !== "list_mail_events" ||
       Object.keys(args).some(k => !["after_id", "limit", "mailbox"].includes(k))) return invalid();

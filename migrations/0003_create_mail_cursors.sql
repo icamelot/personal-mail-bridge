@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS mail_cursors (
+  scope TEXT PRIMARY KEY,
+  last_id INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);

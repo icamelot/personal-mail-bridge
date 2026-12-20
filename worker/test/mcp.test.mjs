@@ -83,6 +83,7 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync("../migrations/0001_create_mail_events.sql", "utf8"));
   db.exec(readFileSync("../migrations/0002_create_mail_drafts.sql", "utf8"));
+  db.exec(readFileSync("../migrations/0003_create_mail_cursors.sql", "utf8"));
   const [account, database, token] = Array.from({length:3}, () => randomUUID());
   let failure = 0;
   const handle = async (req,res) => {
@@ -92,7 +93,7 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
     let body = "";
     for await (const part of req) body += part;
     const {sql, params} = JSON.parse(body);
-    assert.match(sql, /^(SELECT |INSERT INTO mail_drafts )/);
+    assert.match(sql, /^(SELECT |INSERT INTO mail_drafts |INSERT INTO mail_cursors )/);
     if (failure) {
       res.statusCode = failure;
       return res.end(JSON.stringify({success:false,errors:[token]}));
@@ -126,10 +127,10 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
   for (const protocolVersion of versions)
     assert.equal((await send("initialize",{protocolVersion})).result.protocolVersion,protocolVersion);
   const tools = (await send("tools/list")).result.tools;
-  assert.deepEqual(tools.map(x=>x.name),["list_mail_events","get_mail_detail","create_mail_draft","list_mail_drafts"]);
+  assert.deepEqual(tools.map(x=>x.name),["list_mail_events","get_mail_detail","create_mail_draft","list_mail_drafts","get_mail_cursor","set_mail_cursor"]);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.additionalProperties,false);
-    const readOnly = tool.name !== "create_mail_draft";
+    const readOnly = !["create_mail_draft","set_mail_cursor"].includes(tool.name);
     assert.equal(tool.annotations.readOnlyHint, readOnly);
     assert.equal(tool.annotations.destructiveHint, false);
     assert.equal(tool.annotations.openWorldHint, false);
@@ -185,6 +186,15 @@ test(offline ? "private MCP in process with SQLite" : "private MCP via Wrangler 
     {mailbox:"qq",to:"a@b.c",cc:"bad-cc",subject:"s",body:"b"},
     {mailbox:"qq",to:"a@b.c",subject:"",body:"b"},
   ]) assert.equal((await call(bad,"create_mail_draft")).error.code,-32602);
+  assert.deepEqual(await payload({},"get_mail_cursor"),{scope:"all",initialized:false,last_id:0,updated_at:""});
+  const c1 = await payload({last_id:10},"set_mail_cursor");
+  assert.equal(c1.initialized, true);
+  assert.equal(c1.last_id, 10);
+  const c2 = await payload({last_id:5},"set_mail_cursor");
+  assert.equal(c2.last_id, 10);
+  assert.equal((await payload({},"get_mail_cursor")).last_id, 10);
+  for (const bad of [{scope:"invalid"},{last_id:-1},{last_id:"1"}])
+    assert.equal((await call(bad,"set_mail_cursor")).error.code,-32602);
   for (failure of [500,200]) {
     const response = await call({});
     assert.equal(response.error.code,-32001);
